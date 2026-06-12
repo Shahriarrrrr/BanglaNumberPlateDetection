@@ -1,140 +1,360 @@
 from ultralytics import YOLO
 import cv2
 from sort import *
-from finalBanglaProcess import *
+from finalBanglaProcess import process_plate_region
+import easyocr
 import numpy as np
 import os
 import math
 
-# Load YOLO models
-vehicle_detector = YOLO('yolov8n.pt')
-license_plate_detector = YOLO('licensePlatemodel/best (1).pt')
-
-# Initialize tracker
-tracker = Sort(max_age=20, min_hits=3, iou_threshold=0.3)
-
-# Constants
 PIXEL_TO_METER_RATIO = 0.1
-DROIDCAM_URL = "http://192.168.0.100:4747/video"
-OUTPUT_VIDEO_PATH = 'output/video/PlatePremioSpeed.mp4'
-CROPPED_IMAGE_DIR = 'output/image/'
-os.makedirs(CROPPED_IMAGE_DIR, exist_ok=True)
+DEFAULT_OUTPUT_VIDEO_PATH = "output/video/PlatePremioSpeed.mp4"
+DEFAULT_CROPPED_IMAGE_DIR = "output/image/"
 
-# Open video capture
-cap = cv2.VideoCapture('assets/premiovid.mp4')
-if not cap.isOpened():
-    print("Error: Cannot open video file.")
-    exit()
 
-# Set video capture resolution (optional, based on camera capability)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)  # Max resolution supported by your camera
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+def clamp_plate_box(x1, y1, x2, y2, width, height, padding=10):
+    """Pad a plate box outward and clamp it to the frame so it is always valid."""
+    x1 = max(0, x1 - padding)
+    y1 = max(0, y1 - padding)
+    x2 = min(width, x2 + padding)
+    y2 = min(height, y2 + padding)
+    return x1, y1, x2, y2
 
-# Video properties
-original_fps = int(cap.get(cv2.CAP_PROP_FPS))
-width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-target_fps = 30
-skip_interval = max(1, round(original_fps / target_fps))
 
-# Video writer
-output_video = cv2.VideoWriter(
-    OUTPUT_VIDEO_PATH,
-    cv2.VideoWriter_fourcc(*'mp4v'),
-    target_fps,
-    (width, height)
-)
+def save_plate_crop(frame, box, crop_filename):
+    """Save an enhanced crop of a plate box. Returns False if the box is degenerate."""
+    x1, y1, x2, y2 = box
+    if x2 <= x1 or y2 <= y1:
+        return False
 
-# Variables
-frame_nmr = 0
-tracked_objects = {}
-speed = 0
+    plate_crop = frame[y1:y2, x1:x2]
+    if plate_crop.size == 0:
+        return False
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        print("Finished processing video.")
-        break
+    larger_crop = cv2.resize(plate_crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    gray_plate = cv2.cvtColor(larger_crop, cv2.COLOR_BGR2GRAY)
+    enhanced_plate = cv2.equalizeHist(gray_plate)
+    cv2.imwrite(crop_filename, enhanced_plate)
+    return True
 
-    frame_nmr += 1
-    if frame_nmr % skip_interval != 0:
-        continue
 
-    # Detect vehicles
-    vehicle_results = vehicle_detector(frame)[0]
-    vehicle_boxes = []
+def draw_plate_box(frame, box, label, color=(0, 255, 0)):
+    """Draw a bounding box with a filled label background for readability."""
+    x1, y1, x2, y2 = box
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    if not label:
+        return
 
-    # Filter for vehicles (class 2: car, 3: motorcycle, 5: bus, 7: truck)
-    for box in vehicle_results.boxes.data.tolist():
-        if int(box[5]) in [2, 3, 5, 7]:
-            vehicle_boxes.append(box[:5])  # [x1, y1, x2, y2, conf]
+    (text_w, text_h), baseline = cv2.getTextSize(
+        label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+    )
+    top = max(0, y1 - text_h - baseline - 4)
+    cv2.rectangle(frame, (x1, top), (x1 + text_w + 6, top + text_h + baseline + 4), color, -1)
+    cv2.putText(
+        frame, label, (x1 + 3, top + text_h + 2),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2
+    )
 
-    detections = np.array(vehicle_boxes) if vehicle_boxes else np.empty((0, 5))
-    tracked_objects_array = tracker.update(detections)
 
-    # Process tracked vehicles
-    for track in tracked_objects_array:
-        track_id = int(track[4])
-        current_center = (int((track[0] + track[2]) / 2), int((track[1] + track[3]) / 2))
-        current_time = frame_nmr / target_fps
+def plate_label(plates_text, idx):
+    """Build a label from recognized license data, falling back to a generic name."""
+    if plates_text and idx < len(plates_text):
+        data = plates_text[idx].get("license_data")
+        if data:
+            return f"{data['area_english']} {data['number_english']}"
+    return f"Plate {idx + 1}"
 
-        if track_id in tracked_objects:
-            prev_center, prev_time = tracked_objects[track_id]
-            time_diff = current_time - prev_time
 
-            if time_diff > 0:
-                # Calculate speed
-                distance_pixels = math.sqrt((current_center[0] - prev_center[0]) ** 2 +
-                                            (current_center[1] - prev_center[1]) ** 2)
-                speed = (distance_pixels * PIXEL_TO_METER_RATIO / time_diff) * 3.6
+def process_video(
+    video_path,
+    output_video_path=DEFAULT_OUTPUT_VIDEO_PATH,
+    cropped_image_dir=DEFAULT_CROPPED_IMAGE_DIR,
+    target_fps=30,
+    on_detection=None
+):
+    vehicle_detector = YOLO("yolov8n.pt")
+    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+    tracker = Sort(max_age=20, min_hits=3, iou_threshold=0.3)
 
-                # Display speed
-                cv2.rectangle(frame,
-                              (int(track[0]), int(track[1])),
-                              (int(track[2]), int(track[3])),
-                              (255, 0, 0), 2)
-                cv2.putText(frame, f"{speed:.1f} km/h",
-                            (int(track[0]), int(track[1] - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 0, 0), 2)
+    if output_video_path:
+        output_dir = os.path.dirname(output_video_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(cropped_image_dir, exist_ok=True)
 
-        tracked_objects[track_id] = (current_center, current_time)
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError(f"Error: Cannot open video file: {video_path}")
 
-    # Process license plates
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+    original_fps = int(cap.get(cv2.CAP_PROP_FPS))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    skip_interval = max(1, round(original_fps / target_fps))
+
+    output_video = None
+    if output_video_path:
+        output_video = cv2.VideoWriter(
+            output_video_path,
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            target_fps,
+            (width, height)
+        )
+
+    frame_nmr = 0
+    tracked_objects = {}
+    speed = 0.0
+
+    reader = easyocr.Reader(["bn"])
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        frame_nmr += 1
+        if frame_nmr % skip_interval != 0:
+            continue
+
+        vehicle_results = vehicle_detector(frame)[0]
+        vehicle_boxes = []
+
+        for box in vehicle_results.boxes.data.tolist():
+            if int(box[5]) in [2, 3, 5, 7]:
+                vehicle_boxes.append(box[:5])
+
+        detections = np.array(vehicle_boxes) if vehicle_boxes else np.empty((0, 5))
+        tracked_objects_array = tracker.update(detections)
+
+        for track in tracked_objects_array:
+            track_id = int(track[4])
+            current_center = (int((track[0] + track[2]) / 2), int((track[1] + track[3]) / 2))
+            current_time = frame_nmr / target_fps
+
+            if track_id in tracked_objects:
+                prev_center, prev_time = tracked_objects[track_id]
+                time_diff = current_time - prev_time
+
+                if time_diff > 0:
+                    distance_pixels = math.sqrt(
+                        (current_center[0] - prev_center[0]) ** 2 +
+                        (current_center[1] - prev_center[1]) ** 2
+                    )
+                    speed = (distance_pixels * PIXEL_TO_METER_RATIO / time_diff) * 3.6
+
+                    cv2.rectangle(
+                        frame,
+                        (int(track[0]), int(track[1])),
+                        (int(track[2]), int(track[3])),
+                        (255, 0, 0), 2
+                    )
+                    cv2.putText(
+                        frame, f"{speed:.1f} km/h",
+                        (int(track[0]), int(track[1] - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 0, 0), 2
+                    )
+
+            tracked_objects[track_id] = (current_center, current_time)
+
+        license_plates = license_plate_detector(frame)[0]
+        if len(license_plates.boxes) > 0:
+            plates_text = process_plate_region(frame, license_plates, speed, reader=reader)
+
+            for idx, plate in enumerate(license_plates.boxes.data.tolist()):
+                x1, y1, x2, y2, score, class_id = plate
+                box = clamp_plate_box(
+                    int(x1), int(y1), int(x2), int(y2), frame.shape[1], frame.shape[0]
+                )
+
+                crop_filename = os.path.join(cropped_image_dir, f"plate_{frame_nmr}_{idx}.jpg")
+                saved = save_plate_crop(frame, box, crop_filename)
+
+                draw_plate_box(frame, box, plate_label(plates_text, idx))
+
+                if on_detection and saved and plates_text and idx < len(plates_text):
+                    plate_info = plates_text[idx]
+                    if plate_info.get("license_data"):
+                        on_detection(plate_info["license_data"], crop_filename, frame_nmr)
+
+        if output_video is not None:
+            output_video.write(frame)
+
+    cap.release()
+    if output_video is not None:
+        output_video.release()
+    cv2.destroyAllWindows()
+
+
+def process_image(
+    image_path,
+    output_image_path=None,
+    cropped_image_dir=DEFAULT_CROPPED_IMAGE_DIR,
+    on_detection=None
+):
+    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+
+    os.makedirs(cropped_image_dir, exist_ok=True)
+    if output_image_path:
+        output_dir = os.path.dirname(output_image_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+
+    frame = cv2.imread(image_path)
+    if frame is None:
+        raise ValueError(f"Error: Cannot open image file: {image_path}")
+
+    reader = easyocr.Reader(["bn"])
+
     license_plates = license_plate_detector(frame)[0]
     if len(license_plates.boxes) > 0:
-        plates_text = process_plate_region(frame, license_plates, speed)
+        plates_text = process_plate_region(frame, license_plates, 0.0, reader=reader)
+
         for idx, plate in enumerate(license_plates.boxes.data.tolist()):
             x1, y1, x2, y2, score, class_id = plate
-            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+            box = clamp_plate_box(
+                int(x1), int(y1), int(x2), int(y2), frame.shape[1], frame.shape[0]
+            )
 
-            # Add padding around the bounding box
-            padding = 10
-            x1 = max(0, x1 - padding)
-            y1 = max(0, y1 - padding)
-            x2 = min(frame.shape[1], x2 + padding)
-            y2 = min(frame.shape[0], y2 + padding)
+            crop_filename = os.path.join(cropped_image_dir, f"plate_image_{idx}.jpg")
+            saved = save_plate_crop(frame, box, crop_filename)
 
-            # Crop the license plate region
-            plate_crop = frame[y1:y2, x1:x2]
+            draw_plate_box(frame, box, plate_label(plates_text, idx))
 
-            # Resize and enhance the cropped image
-            larger_crop = cv2.resize(plate_crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-            gray_plate = cv2.cvtColor(larger_crop, cv2.COLOR_BGR2GRAY)
-            enhanced_plate = cv2.equalizeHist(gray_plate)
+            if on_detection and saved and plates_text and idx < len(plates_text):
+                plate_info = plates_text[idx]
+                if plate_info.get("license_data"):
+                    on_detection(plate_info["license_data"], crop_filename, None)
 
-            # Save the enhanced image
-            crop_filename = os.path.join(CROPPED_IMAGE_DIR, f'plate_{frame_nmr}_{idx}.jpg')
-            cv2.imwrite(crop_filename, enhanced_plate)
+    if output_image_path:
+        cv2.imwrite(output_image_path, frame)
 
-            # Draw bounding box on the original frame
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(frame, f"Plate {idx + 1}", (x1, y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-    # Write the processed frame to the output video
-    output_video.write(frame)
+def process_stream(
+    stream_url,
+    output_video_path=None,
+    cropped_image_dir=DEFAULT_CROPPED_IMAGE_DIR,
+    target_fps=30,
+    max_frames=None,
+    on_detection=None
+):
+    vehicle_detector = YOLO("yolov8n.pt")
+    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+    tracker = Sort(max_age=20, min_hits=3, iou_threshold=0.3)
 
-# Release resources
-cap.release()
-output_video.release()
-cv2.destroyAllWindows()
+    if output_video_path:
+        output_dir = os.path.dirname(output_video_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(cropped_image_dir, exist_ok=True)
+
+    cap = cv2.VideoCapture(stream_url)
+    if not cap.isOpened():
+        raise ValueError(f"Error: Cannot open stream: {stream_url}")
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+    original_fps = int(cap.get(cv2.CAP_PROP_FPS)) or target_fps
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    skip_interval = max(1, round(original_fps / target_fps))
+
+    output_video = None
+    if output_video_path:
+        output_video = cv2.VideoWriter(
+            output_video_path,
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            target_fps,
+            (width, height)
+        )
+
+    frame_nmr = 0
+    tracked_objects = {}
+    speed = 0.0
+    reader = easyocr.Reader(["bn"])
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        frame_nmr += 1
+        if frame_nmr % skip_interval != 0:
+            continue
+
+        vehicle_results = vehicle_detector(frame)[0]
+        vehicle_boxes = []
+
+        for box in vehicle_results.boxes.data.tolist():
+            if int(box[5]) in [2, 3, 5, 7]:
+                vehicle_boxes.append(box[:5])
+
+        detections = np.array(vehicle_boxes) if vehicle_boxes else np.empty((0, 5))
+        tracked_objects_array = tracker.update(detections)
+
+        for track in tracked_objects_array:
+            track_id = int(track[4])
+            current_center = (int((track[0] + track[2]) / 2), int((track[1] + track[3]) / 2))
+            current_time = frame_nmr / target_fps
+
+            if track_id in tracked_objects:
+                prev_center, prev_time = tracked_objects[track_id]
+                time_diff = current_time - prev_time
+
+                if time_diff > 0:
+                    distance_pixels = math.sqrt(
+                        (current_center[0] - prev_center[0]) ** 2 +
+                        (current_center[1] - prev_center[1]) ** 2
+                    )
+                    speed = (distance_pixels * PIXEL_TO_METER_RATIO / time_diff) * 3.6
+
+                    cv2.rectangle(
+                        frame,
+                        (int(track[0]), int(track[1])),
+                        (int(track[2]), int(track[3])),
+                        (255, 0, 0), 2
+                    )
+                    cv2.putText(
+                        frame, f"{speed:.1f} km/h",
+                        (int(track[0]), int(track[1] - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 0, 0), 2
+                    )
+
+            tracked_objects[track_id] = (current_center, current_time)
+
+        license_plates = license_plate_detector(frame)[0]
+        if len(license_plates.boxes) > 0:
+            plates_text = process_plate_region(frame, license_plates, speed, reader=reader)
+
+            for idx, plate in enumerate(license_plates.boxes.data.tolist()):
+                x1, y1, x2, y2, score, class_id = plate
+                box = clamp_plate_box(
+                    int(x1), int(y1), int(x2), int(y2), frame.shape[1], frame.shape[0]
+                )
+
+                crop_filename = os.path.join(cropped_image_dir, f"plate_stream_{frame_nmr}_{idx}.jpg")
+                saved = save_plate_crop(frame, box, crop_filename)
+
+                draw_plate_box(frame, box, plate_label(plates_text, idx))
+
+                if on_detection and saved and plates_text and idx < len(plates_text):
+                    plate_info = plates_text[idx]
+                    if plate_info.get("license_data"):
+                        on_detection(plate_info["license_data"], crop_filename, frame_nmr)
+
+        if output_video is not None:
+            output_video.write(frame)
+
+        if max_frames is not None and frame_nmr >= max_frames:
+            break
+
+    cap.release()
+    if output_video is not None:
+        output_video.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    process_video("assets/premiovid.mp4")

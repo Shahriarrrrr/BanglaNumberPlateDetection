@@ -1,7 +1,4 @@
-from sort import *
-import numpy as np
 import cv2
-import json
 from datetime import datetime
 import difflib
 import easyocr
@@ -82,12 +79,12 @@ def extract_license_text(text, speed):
     # Validate license plate
     if not is_valid_license(area_english, number_english):
         print(f"Invalid license plate: {area_english}-{number_english}")
-        return None, None  # Skip saving and return nothing
+        return None
 
     # If the number length is incorrect, skip it
     if len(number_english) != 7:
         print(f"Invalid license number length: {number_english}")
-        return None, None  # Skip saving and return nothing
+        return None
 
     license_data = {
         "timestamp": datetime.now().isoformat(),
@@ -99,28 +96,7 @@ def extract_license_text(text, speed):
         "speed": round(speed, 2)
     }
 
-    # Save to JSON file
-    try:
-        # Read existing data if file exists
-        try:
-            with open('license_plates.json', 'r', encoding='utf-8') as f:
-                existing_data = json.load(f)
-                if not isinstance(existing_data, list):
-                    existing_data = [existing_data]
-        except (FileNotFoundError, json.JSONDecodeError):
-            existing_data = []
-
-        # Append new data
-        existing_data.append(license_data)
-
-        # Write back to file with all data
-        with open('license_plates.json', 'w', encoding='utf-8') as f:
-            json.dump(existing_data, f, ensure_ascii=False, indent=4)
-
-    except Exception as e:
-        print(f"Error saving to JSON file: {e}")
-
-    return area_english, number_english
+    return license_data
 
 def process_plate_region(image, results, speed, reader=None):
     """
@@ -144,14 +120,23 @@ def process_plate_region(image, results, speed, reader=None):
         for box in results.boxes:
             x1, y1, x2, y2 = map(int, box.xyxy[0])
 
-            # Input validation
-            if not all(x >= 0 for x in [x1, y1, x2, y2]):
+            # Clamp to image bounds so the region is always valid. We always
+            # append one entry per detected box (license_data=None when the box
+            # is unusable) so the caller can align plates_text[idx] with
+            # results.boxes[idx].
+            h, w = image.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w, x2), min(h, y2)
+
+            if x2 <= x1 or y2 <= y1:
+                plates_text.append({"license_data": None, "bbox": (x1, y1, x2, y2)})
                 continue
 
             plate_region = image[y1:y2, x1:x2]
 
             # Basic checks
             if plate_region.size == 0:
+                plates_text.append({"license_data": None, "bbox": (x1, y1, x2, y2)})
                 continue
 
             # Preprocess plate region
@@ -164,21 +149,17 @@ def process_plate_region(image, results, speed, reader=None):
             # OCR processing
             ocr_results = reader.readtext(denoised)
 
+            license_data = None
             if ocr_results:
                 original_text = " ".join([detection[1] for detection in ocr_results])
-                area, number = extract_license_text(original_text, speed)
-                modified_text = f"{area} {number}"
+                license_data = extract_license_text(original_text, speed)
 
-                # Draw text on image
-                cv2.putText(image, modified_text,
-                            (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.9, (0, 255, 0), 2)
-
-                plates_text.append({
-                    'original_text': original_text,
-                    'modified_text': (area, number),
-                    'bbox': (x1, y1, x2, y2)
-                })
+            # The caller (final.py) draws the bounding box and label; we only
+            # return the recognized data here so labels are not drawn twice.
+            plates_text.append({
+                "license_data": license_data,
+                "bbox": (x1, y1, x2, y2)
+            })
 
     except Exception as e:
         print(f"Error processing plate region: {e}")
