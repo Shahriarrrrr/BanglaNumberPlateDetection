@@ -49,6 +49,130 @@ def download_url_to_file(url: str, dest_path: str, timeout: int = 30):
                     out_file.write(chunk)
 
 
+def _looks_like_direct_video(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return path.endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"))
+
+
+def download_video_url(url: str, dest_path: str, max_height: int = 720):
+    """Download a video from a direct media URL or a hosting site (YouTube, etc.).
+
+    Direct media files are streamed straight to disk. Everything else is handed
+    to yt-dlp, which resolves the real stream for YouTube and similar sites
+    (a plain requests.get would just fetch the HTML watch page).
+
+    max_height caps the resolution. YouTube serves <=720p as a single progressive
+    mp4 (no merge needed); 1080p+ comes as separate video/audio streams that
+    yt-dlp must merge with ffmpeg, so that path requires ffmpeg on PATH.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="Only http/https URLs are supported.")
+
+    if _looks_like_direct_video(url):
+        download_url_to_file(url, dest_path)
+        return
+
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    if max_height > 720 and not has_ffmpeg:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"max_height={max_height} needs ffmpeg on PATH to merge the separate "
+                "video/audio streams YouTube serves above 720p. Install ffmpeg, or use "
+                "max_height<=720."
+            ),
+        )
+
+    try:
+        import yt_dlp
+    except ImportError:
+        raise HTTPException(
+            status_code=500,
+            detail="yt-dlp is required for YouTube/streaming URLs. Install it: pip install yt-dlp",
+        )
+
+    if has_ffmpeg:
+        # With ffmpeg we can merge separate streams, so take the best video up to
+        # the height cap. (YouTube's progressive single-file streams are only
+        # ~360p, so we must NOT prefer them — that was the 360p bug.)
+        video_format = (
+            f"bestvideo[height<={max_height}]+bestaudio/"
+            f"best[height<={max_height}]/best"
+        )
+    else:
+        # No ffmpeg: only progressive single-file streams are usable (≈360p–720p).
+        video_format = (
+            f"best[ext=mp4][height<={max_height}]/"
+            f"best[height<={max_height}]/best"
+        )
+
+    ydl_opts = {
+        "format": video_format,
+        "merge_output_format": "mp4",
+        "outtmpl": dest_path,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to download video URL: {exc}")
+
+
+def _save_upload(file: UploadFile) -> str:
+    """Persist an uploaded file under ./uploads and return its path."""
+    uploads_dir = "uploads"
+    os.makedirs(uploads_dir, exist_ok=True)
+    name = f"{uuid4().hex}_{file.filename}" if file.filename else f"{uuid4().hex}.mp4"
+    dest = os.path.join(uploads_dir, name)
+    with open(dest, "wb") as out_file:
+        shutil.copyfileobj(file.file, out_file)
+    return dest
+
+
+def _start_video_job(video_path: str, source: str, **detection_kwargs) -> "schemas.JobStatus":
+    """Register a job, run detection on a background thread, and return its status.
+
+    detection_kwargs are forwarded to run_detection (sample_every_seconds,
+    plate_only, output_fps, target_fps, dedup, ...).
+    """
+    job_id = uuid4().hex
+    output_video_path = os.path.join("output", "video", f"{job_id}.mp4")
+    output_video_url = static_url(output_video_path)
+    cropped_image_dir = os.path.join("output", "image", job_id)
+
+    JOBS[job_id] = {
+        "status": "running",
+        "output_video_path": output_video_path,
+        "output_video_url": output_video_url,
+        "error": None,
+    }
+
+    def job_runner():
+        try:
+            run_detection(
+                video_path=video_path,
+                output_video_path=output_video_path,
+                cropped_image_dir=cropped_image_dir,
+                source=source,
+                **detection_kwargs,
+            )
+            JOBS[job_id]["status"] = "completed"
+        except Exception as exc:
+            JOBS[job_id]["status"] = "failed"
+            JOBS[job_id]["error"] = str(exc)
+
+    threading.Thread(target=job_runner, daemon=True).start()
+
+    return schemas.JobStatus(
+        job_id=job_id, status="running",
+        output_video_path=output_video_path, output_video_url=output_video_url,
+    )
+
+
 @app.on_event("startup")
 def on_startup():
     # Postgres in docker-compose may not be ready when the app starts, so retry.
@@ -66,49 +190,22 @@ def on_startup():
 @app.post("/detect/video", response_model=schemas.JobStatus)
 def detect_video(
     video_path: str | None = None,
-    file: UploadFile | None = File(default=None)
+    file: UploadFile | None = File(default=None),
+    sample_every_seconds: float = 2.0,
+    plate_only: bool = True,
 ):
+    """Fast pass: sparse sampling + plate-only, rendered as a short timelapse."""
     if not video_path and not file:
         raise HTTPException(status_code=400, detail="Provide video_path or upload a file.")
 
     if file:
-        uploads_dir = "uploads"
-        os.makedirs(uploads_dir, exist_ok=True)
-        upload_name = f"{uuid4().hex}_{file.filename}"
-        video_path = os.path.join(uploads_dir, upload_name)
-        with open(video_path, "wb") as out_file:
-            shutil.copyfileobj(file.file, out_file)
+        video_path = _save_upload(file)
 
-    job_id = uuid4().hex
-    output_video_path = os.path.join("output", "video", f"{job_id}.mp4")
-    output_video_url = static_url(output_video_path)
-    cropped_image_dir = os.path.join("output", "image", job_id)
-
-    JOBS[job_id] = {
-        "status": "running",
-        "output_video_path": output_video_path,
-        "output_video_url": output_video_url,
-        "error": None
-    }
-
-    def job_runner():
-        try:
-            run_detection(
-                video_path=video_path,
-                output_video_path=output_video_path,
-                cropped_image_dir=cropped_image_dir,
-                source=video_path
-            )
-            JOBS[job_id]["status"] = "completed"
-        except Exception as exc:
-            JOBS[job_id]["status"] = "failed"
-            JOBS[job_id]["error"] = str(exc)
-
-    threading.Thread(target=job_runner, daemon=True).start()
-
-    return schemas.JobStatus(
-        job_id=job_id, status="running",
-        output_video_path=output_video_path, output_video_url=output_video_url
+    return _start_video_job(
+        video_path, video_path,
+        sample_every_seconds=sample_every_seconds,
+        plate_only=plate_only,
+        output_fps=5,
     )
 
 
@@ -219,42 +316,88 @@ def detect_live(
 
 
 @app.post("/detect/video-url", response_model=schemas.JobStatus)
-def detect_video_url(url: str):
-    uploads_dir = "uploads"
-    os.makedirs(uploads_dir, exist_ok=True)
-    video_path = os.path.join(uploads_dir, f"{uuid4().hex}.mp4")
-    download_url_to_file(url, video_path)
+def detect_video_url(
+    url: str,
+    sample_every_seconds: float = 2.0,
+    plate_only: bool = True,
+):
+    """Fast pass for a URL (YouTube via yt-dlp, capped at 720p)."""
+    os.makedirs("uploads", exist_ok=True)
+    video_path = os.path.join("uploads", f"{uuid4().hex}.mp4")
+    download_video_url(url, video_path, max_height=720)
 
-    job_id = uuid4().hex
-    output_video_path = os.path.join("output", "video", f"{job_id}.mp4")
-    output_video_url = static_url(output_video_path)
-    cropped_image_dir = os.path.join("output", "image", job_id)
+    return _start_video_job(
+        video_path, url,
+        sample_every_seconds=sample_every_seconds,
+        plate_only=plate_only,
+        output_fps=5,
+    )
 
-    JOBS[job_id] = {
-        "status": "running",
-        "output_video_path": output_video_path,
-        "output_video_url": output_video_url,
-        "error": None
-    }
 
-    def job_runner():
-        try:
-            run_detection(
-                video_path=video_path,
-                output_video_path=output_video_path,
-                cropped_image_dir=cropped_image_dir,
-                source=url
-            )
-            JOBS[job_id]["status"] = "completed"
-        except Exception as exc:
-            JOBS[job_id]["status"] = "failed"
-            JOBS[job_id]["error"] = str(exc)
+@app.post("/detect/video-hq", response_model=schemas.JobStatus)
+def detect_video_hq(
+    video_path: str | None = None,
+    file: UploadFile | None = File(default=None),
+    sample_every_seconds: float = 1.0,
+    output_fps: float | None = None,
+    plate_only: bool = True,
+    target_fps: int = 30,
+    dedup: bool = True,
+):
+    """High-quality / full-duration pass over an uploaded file or local path.
 
-    threading.Thread(target=job_runner, daemon=True).start()
+    Tunable knobs:
+      - sample_every_seconds: seconds between sampled frames. Smaller = smoother
+        + more thorough + slower. Set 0 to process every frame (target_fps).
+      - output_fps: rendered playback fps. None = real-time (clip spans the full
+        source duration). A number gives a fixed-speed review.
+      - plate_only: False also runs vehicle detection + speed (slower).
+      - target_fps: frames/sec to keep when sample_every_seconds is 0.
+      - dedup: report each unique plate once.
+    """
+    if not video_path and not file:
+        raise HTTPException(status_code=400, detail="Provide video_path or upload a file.")
 
-    return schemas.JobStatus(
-        job_id=job_id, status="running",
-        output_video_path=output_video_path, output_video_url=output_video_url
+    if file:
+        video_path = _save_upload(file)
+
+    return _start_video_job(
+        video_path, video_path,
+        sample_every_seconds=(sample_every_seconds or None),
+        output_fps=output_fps,
+        plate_only=plate_only,
+        target_fps=target_fps,
+        dedup=dedup,
+    )
+
+
+@app.post("/detect/video-hq-url", response_model=schemas.JobStatus)
+def detect_video_hq_url(
+    url: str,
+    sample_every_seconds: float = 1.0,
+    output_fps: float | None = None,
+    plate_only: bool = True,
+    target_fps: int = 30,
+    dedup: bool = True,
+    max_height: int = 1080,
+):
+    """High-quality / full-duration pass over a URL (YouTube via yt-dlp).
+
+    Same knobs as /detect/video-hq, plus max_height (download resolution).
+    Note: max_height > 720 needs ffmpeg on PATH to merge YouTube's separate
+    video/audio streams.
+    """
+    os.makedirs("uploads", exist_ok=True)
+    video_path = os.path.join("uploads", f"{uuid4().hex}.mp4")
+    download_video_url(url, video_path, max_height=max_height)
+
+    return _start_video_job(
+        video_path, url,
+        sample_every_seconds=(sample_every_seconds or None),
+        output_fps=output_fps,
+        plate_only=plate_only,
+        target_fps=target_fps,
+        dedup=dedup,
     )
 
 

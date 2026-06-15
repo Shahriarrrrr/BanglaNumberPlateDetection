@@ -25,3 +25,4 @@ sqlalchemy>=2.0.0
 psycopg2-binary>=2.9.0
 python-multipart>=0.0.9
 requests>=2.31.0
+yt-dlp>=2024.0.0          # resolve/download YouTube & other hosted video URLs

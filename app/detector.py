@@ -4,7 +4,17 @@ from . import crud
 from final import process_image, process_stream, process_video
 
 
-def run_detection(video_path, output_video_path, cropped_image_dir, source=None):
+def run_detection(
+    video_path,
+    output_video_path,
+    cropped_image_dir,
+    source=None,
+    sample_every_seconds=2.0,
+    plate_only=True,
+    output_fps=5,
+    target_fps=30,
+    dedup=True,
+):
     os.makedirs(cropped_image_dir, exist_ok=True)
     db = SessionLocal()
 
@@ -28,7 +38,12 @@ def run_detection(video_path, output_video_path, cropped_image_dir, source=None)
             video_path=video_path,
             output_video_path=output_video_path,
             cropped_image_dir=cropped_image_dir,
-            on_detection=on_detection
+            on_detection=on_detection,
+            sample_every_seconds=sample_every_seconds,
+            plate_only=plate_only,
+            output_fps=output_fps,
+            target_fps=target_fps,
+            dedup=dedup,
         )
     finally:
         db.close()
