@@ -7,6 +7,27 @@ import numpy as np
 import os
 import math
 
+# --- Detection models -------------------------------------------------------
+# The plate detector was retrained with YOLO11. Prefer the OpenVINO export
+# (much faster on a CPU-only Intel machine); fall back to the PyTorch weights
+# when OpenVINO isn't installed or the export folder is missing.
+VEHICLE_MODEL = "yolov8n.pt"
+_PLATE_OPENVINO = "licensePlatemodel/best_openvino_model"
+_PLATE_PT = "licensePlatemodel/best.pt"
+
+
+def _resolve_plate_model():
+    if os.path.isdir(_PLATE_OPENVINO):
+        try:
+            import openvino  # noqa: F401
+            return _PLATE_OPENVINO
+        except ImportError:
+            pass
+    return _PLATE_PT
+
+
+PLATE_MODEL = _resolve_plate_model()
+
 PIXEL_TO_METER_RATIO = 0.1
 DEFAULT_OUTPUT_VIDEO_PATH = "output/video/PlatePremioSpeed.mp4"
 DEFAULT_CROPPED_IMAGE_DIR = "output/image/"
@@ -72,8 +93,8 @@ def process_video(
     target_fps=30,
     on_detection=None
 ):
-    vehicle_detector = YOLO("yolov8n.pt")
-    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+    vehicle_detector = YOLO(VEHICLE_MODEL)
+    license_plate_detector = YOLO(PLATE_MODEL)
     tracker = Sort(max_age=20, min_hits=3, iou_threshold=0.3)
 
     if output_video_path:
@@ -193,7 +214,7 @@ def process_image(
     cropped_image_dir=DEFAULT_CROPPED_IMAGE_DIR,
     on_detection=None
 ):
-    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+    license_plate_detector = YOLO(PLATE_MODEL)
 
     os.makedirs(cropped_image_dir, exist_ok=True)
     if output_image_path:
@@ -239,8 +260,8 @@ def process_stream(
     max_frames=None,
     on_detection=None
 ):
-    vehicle_detector = YOLO("yolov8n.pt")
-    license_plate_detector = YOLO("licensePlatemodel/best (1).pt")
+    vehicle_detector = YOLO(VEHICLE_MODEL)
+    license_plate_detector = YOLO(PLATE_MODEL)
     tracker = Sort(max_age=20, min_hits=3, iou_threshold=0.3)
 
     if output_video_path:

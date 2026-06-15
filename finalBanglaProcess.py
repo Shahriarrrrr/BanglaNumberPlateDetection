@@ -22,8 +22,14 @@ vclass = [
 # Generate area dictionary
 area_dictionary = [f'{w}-{c}' for w in words for c in vclass]
 
-# Bangla numerals set
-nums = set('০১২৩৪৫৬৭৮৯')
+# Bangla numerals plus the ASCII digits EasyOCR frequently substitutes for
+# them (e.g. it reads ৮ as "8", ০ as "0"). Map every digit char to ASCII so
+# the number parser keeps these instead of dumping them into the area field.
+bn_to_ascii_digit = {
+    '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4',
+    '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9',
+}
+nums = set(bn_to_ascii_digit) | set('0123456789')
 
 def transliterate(text):
     """Transliterate Bangla text into English."""
@@ -56,9 +62,9 @@ def extract_license_text(text, speed):
             else:
                 area += "-"
         elif c in nums:
-            number += c
-        else:
-            area += c
+            number += bn_to_ascii_digit.get(c, c)  # normalize ৮/8 etc. to ASCII
+        elif 'ঀ' <= c <= '৿' or c == ' ':
+            area += c  # keep Bangla letters/space, drop OCR junk like ':' (misread 'গ')
 
     area = area[::-1]
     match = difflib.get_close_matches(area, area_dictionary, n=1, cutoff=0.5)
@@ -72,9 +78,10 @@ def extract_license_text(text, speed):
     if number.find("-") == -1 and len(number) == 6:
         number = number[:2] + "-" + number[2:]
 
-    # Transliterate area and number
+    # Transliterate area; the number is already normalized to ASCII digits in
+    # the loop above, so it needs no (network-dependent) transliteration.
     area_english = transliterate(area)
-    number_english = transliterate(number)
+    number_english = number.strip()
 
     # Validate license plate
     if not is_valid_license(area_english, number_english):

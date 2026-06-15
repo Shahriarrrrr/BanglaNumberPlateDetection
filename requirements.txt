@@ -1,19 +1,27 @@
-opencv-python==4.8.0.74
-ultralytics==8.0.161
-numpy==1.25.0
-torch==2.0.1
-#sort==0.0.6
-numpy>=1.21.0
+# --- Core CV / detection ---
+ultralytics>=8.3.0        # YOLO11 support (was 8.0.161)
+opencv-python>=4.8.0
+numpy>=1.24,<2.0          # <2.0 keeps easyocr/opencv happy
+torch>=2.0.0
+torchvision>=0.15.0
 matplotlib>=3.4.0
 imutils>=0.5.4
-ultralytics>=8.0.0
-opencv-python>=4.5.0
-easyocr>=1.4.1
+
+# --- OCR / text ---
+easyocr>=1.7.0
 translate>=3.6.1
+
+# --- Fast CPU inference on the Intel i5-11400 (no GPU) ---
+openvino>=2024.0.0
+onnxruntime>=1.16.0
+
+# --- Tracking (SORT uses filterpy) ---
+filterpy>=1.4.5
+
+# --- API / DB ---
 fastapi>=0.110.0
 uvicorn[standard]>=0.27.0
 sqlalchemy>=2.0.0
 psycopg2-binary>=2.9.0
 python-multipart>=0.0.9
-filterpy>=1.4.5
 requests>=2.31.0
